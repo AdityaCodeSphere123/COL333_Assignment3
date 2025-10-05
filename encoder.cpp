@@ -22,25 +22,44 @@ vector<vector<int>> clauses;
 // Grid dimensions and line/turn counts
 int N, M, K, J;
 
-// Variable mapping functions
-// P_x,y,k: Metro line k passes through cell (x, y)
+// --- New Variable Mapping ---
+// We use directed edge variables with an associated turn count.
+// The variable space is partitioned into 5 blocks:
+// 1. HR: Rightward horizontal edges: (x,y) -> (x+1,y)
+// 2. HL: Leftward horizontal edges:  (x,y) -> (x-1,y)
+// 3. VD: Downward vertical edges:    (x,y) -> (x,y+1)
+// 4. VU: Upward vertical edges:      (x,y) -> (x,y-1)
+// 5. P:  Cell occupancy (auxiliary): line k occupies (x,y)
+
+int num_vars_per_edge_type;
+int hr_base, hl_base, vd_base, vu_base, p_base;
+int total_variables;
+
+void setup_var_map() {
+    // Size of one edge block, e.g., all HR variables for all cells, lines, and turns.
+    num_vars_per_edge_type = N * M * K * (J + 1);
+    hr_base = 1;
+    hl_base = hr_base + num_vars_per_edge_type;
+    vd_base = hl_base + num_vars_per_edge_type;
+    vu_base = vd_base + num_vars_per_edge_type;
+    p_base = vu_base + num_vars_per_edge_type;
+    total_variables = p_base + (N * M * K) - 1;
+}
+
+// Calculates the unique offset for a variable within its block.
+int edge_var_offset(int x, int y, int k, int t) {
+    return k * (N * M * (J + 1)) + y * (N * (J + 1)) + x * (J + 1) + t;
+}
+
+// Get the variable number for each directed edge type
+int hr_var(int x, int y, int k, int t) { return hr_base + edge_var_offset(x, y, k, t); }
+int hl_var(int x, int y, int k, int t) { return hl_base + edge_var_offset(x, y, k, t); }
+int vd_var(int x, int y, int k, int t) { return vd_base + edge_var_offset(x, y, k, t); }
+int vu_var(int x, int y, int k, int t) { return vu_base + edge_var_offset(x, y, k, t); }
+
+// Get the variable number for the auxiliary cell occupancy variable
 int p_var(int x, int y, int k) {
-    return 1 + k * (N * M) + y * N + x;
-}
-
-// H_x,y,k: Horizontal segment for line k from (x, y) to (x+1, y)
-int h_var(int x, int y, int k) {
-    return 1 + K * N * M + k * ( (N - 1) * M) + y * (N - 1) + x;
-}
-
-// V_x,y,k: Vertical segment for line k from (x, y) to (x, y+1)
-int v_var(int x, int y, int k) {
-    return 1 + K * N * M + K * (N - 1) * M + k * (N * (M - 1)) + y * N + x;
-}
-
-// T_x,y,k: Line k makes a turn at (x,y)
-int t_var(int x, int y, int k) {
-     return 1 + K * N * M + K * (N - 1) * M + K * N * (M - 1) + k * (N * M) + y * N + x;
+    return p_base + k * (N * M) + y * N + x;
 }
 
 // Helper to add a clause
@@ -48,31 +67,126 @@ void add_clause(const vector<int>& clause) {
     clauses.push_back(clause);
 }
 
-// Generate combinations for at-most-k constraints
-void combinations(int offset, int k_max, int n, vector<int>& current, vector<vector<int>>& result) {
-    if (current.size() == k_max) {
-        result.push_back(current);
-        return;
-    }
-    if (offset >= n) {
-        return;
-    }
-    current.push_back(offset);
-    combinations(offset + 1, k_max, n, current, result);
-    current.pop_back();
-    combinations(offset + 1, k_max, n, current, result);
-}
-
 
 void create_constraints(const Input& input) {
-    N = input.N;
-    M = input.M;
-    K = input.K;
-    J = input.J;
+    N = input.N; M = input.M; K = input.K; J = input.J;
+    setup_var_map();
 
-    // Constraint 1: At most one metro line per cell
+    for (int k = 0; k < K; ++k) {
+        int sx = input.starts[k].first, sy = input.starts[k].second;
+        int ex = input.ends[k].first,   ey = input.ends[k].second;
+
+        // --- START & END NODE CONSTRAINTS ---
+        vector<int> start_outgoing_t0;
+        if (sx < N - 1) start_outgoing_t0.push_back(hr_var(sx, sy, k, 0));
+        if (sx > 0)     start_outgoing_t0.push_back(hl_var(sx, sy, k, 0));
+        if (sy < M - 1) start_outgoing_t0.push_back(vd_var(sx, sy, k, 0));
+        if (sy > 0)     start_outgoing_t0.push_back(vu_var(sx, sy, k, 0));
+
+        // Start node: Exactly one outgoing edge, with 0 turns.
+        add_clause(start_outgoing_t0); // At least one
+        for (size_t i = 0; i < start_outgoing_t0.size(); ++i) {
+            for (size_t j = i + 1; j < start_outgoing_t0.size(); ++j) {
+                add_clause({-start_outgoing_t0[i], -start_outgoing_t0[j]}); // At most one
+            }
+        }
+        // No outgoing edges with > 0 turns from start
+        for (int t = 1; t <= J; ++t) {
+            if (sx < N - 1) add_clause({-hr_var(sx, sy, k, t)});
+            if (sx > 0)     add_clause({-hl_var(sx, sy, k, t)});
+            if (sy < M - 1) add_clause({-vd_var(sx, sy, k, t)});
+            if (sy > 0)     add_clause({-vu_var(sx, sy, k, t)});
+        }
+
+
+        vector<int> end_incoming;
+        for (int t = 0; t <= J; ++t) {
+            if (ex < N - 1) end_incoming.push_back(hr_var(ex-1, ey, k, t));
+            if (ex > 0)     end_incoming.push_back(hl_var(ex+1, ey, k, t));
+            if (ey < M - 1) end_incoming.push_back(vd_var(ex, ey-1, k, t));
+            if (ey > 0)     end_incoming.push_back(vu_var(ex, ey+1, k, t));
+        }
+
+        // End node: Exactly one incoming edge, with any valid turn count. No outgoing edges.
+        add_clause(end_incoming); // At least one
+        for (size_t i = 0; i < end_incoming.size(); ++i) {
+            for (size_t j = i + 1; j < end_incoming.size(); ++j) {
+                add_clause({-end_incoming[i], -end_incoming[j]}); // At most one
+            }
+        }
+        // No outgoing from end
+        for(int t=0; t<=J; ++t){
+             if (ex < N - 1) add_clause({-hr_var(ex, ey, k, t)});
+             if (ex > 0) add_clause({-hl_var(ex, ey, k, t)});
+             if (ey < M - 1) add_clause({-vd_var(ex, ey, k, t)});
+             if (ey > 0) add_clause({-vu_var(ex, ey, k, t)});
+        }
+
+        // --- INTERNAL NODE CONSTRAINTS (Flow Conservation & Turn Logic) ---
+        for (int y = 0; y < M; ++y) {
+            for (int x = 0; x < N; ++x) {
+                if ((x == sx && y == sy) || (x == ex && y == ey)) continue;
+
+                // Gather all possible incoming and outgoing edges for this cell
+                vector<int> incoming, outgoing;
+                vector<pair<int, int>> in_H, in_V, out_H, out_V;
+
+                // Incoming Edges
+                if (x > 0) for(int t=0; t<=J; ++t) { incoming.push_back(hr_var(x-1,y,k,t)); in_H.push_back({hr_var(x-1,y,k,t), t}); }
+                if (x < N-1) for(int t=0; t<=J; ++t) { incoming.push_back(hl_var(x+1,y,k,t)); in_H.push_back({hl_var(x+1,y,k,t), t}); }
+                if (y > 0) for(int t=0; t<=J; ++t) { incoming.push_back(vd_var(x,y-1,k,t)); in_V.push_back({vd_var(x,y-1,k,t), t}); }
+                if (y < M-1) for(int t=0; t<=J; ++t) { incoming.push_back(vu_var(x,y+1,k,t)); in_V.push_back({vu_var(x,y+1,k,t), t}); }
+
+                // Outgoing Edges
+                if (x < N-1) for(int t=0; t<=J; ++t) { outgoing.push_back(hr_var(x,y,k,t)); out_H.push_back({hr_var(x,y,k,t), t}); }
+                if (x > 0) for(int t=0; t<=J; ++t) { outgoing.push_back(hl_var(x,y,k,t)); out_H.push_back({hl_var(x,y,k,t), t}); }
+                if (y < M-1) for(int t=0; t<=J; ++t) { outgoing.push_back(vd_var(x,y,k,t)); out_V.push_back({vd_var(x,y,k,t), t}); }
+                if (y > 0) for(int t=0; t<=J; ++t) { outgoing.push_back(vu_var(x,y,k,t)); out_V.push_back({vu_var(x,y,k,t), t}); }
+
+                // At most one incoming edge, at most one outgoing edge
+                for (size_t i = 0; i < incoming.size(); ++i) for (size_t j = i + 1; j < incoming.size(); ++j) add_clause({-incoming[i], -incoming[j]});
+                for (size_t i = 0; i < outgoing.size(); ++i) for (size_t j = i + 1; j < outgoing.size(); ++j) add_clause({-outgoing[i], -outgoing[j]});
+
+                // If any edge comes in, exactly one must go out (and vice versa)
+                for(int v_in : incoming) { vector<int> clause = {-v_in}; clause.insert(clause.end(), outgoing.begin(), outgoing.end()); add_clause(clause); }
+                for(int v_out : outgoing) { vector<int> clause = {-v_out}; clause.insert(clause.end(), incoming.begin(), incoming.end()); add_clause(clause); }
+
+                // Turn Propagation Logic
+                // Case 1: Straight (H->H or V->V). Turn count must be identical.
+                for(auto const& in : in_H) for(auto const& out : out_H) if(in.second != out.second) add_clause({-in.first, -out.first});
+                for(auto const& in : in_V) for(auto const& out : out_V) if(in.second != out.second) add_clause({-in.first, -out.first});
+
+                // Case 2: Turn (H->V or V->H). Turn count must increment by 1.
+                for(auto const& in : in_H) for(auto const& out : out_V) if(in.second + 1 != out.second) add_clause({-in.first, -out.first});
+                for(auto const& in : in_V) for(auto const& out : out_H) if(in.second + 1 != out.second) add_clause({-in.first, -out.first});
+            }
+        }
+    }
+
+    // --- CONSTRAINT 1: AT MOST ONE METRO LINE PER CELL ---
     for (int y = 0; y < M; ++y) {
         for (int x = 0; x < N; ++x) {
+            // Define P_x,y,k as true if any edge leaves cell (x,y) for line k
+            vector<int> outgoing_edges;
+            for(int t=0; t<=J; ++t) {
+                if(x<N-1) outgoing_edges.push_back(hr_var(x,y,k,t));
+                if(x>0)   outgoing_edges.push_back(hl_var(x,y,k,t));
+                if(y<M-1) outgoing_edges.push_back(vd_var(x,y,k,t));
+                if(y>0)   outgoing_edges.push_back(vu_var(x,y,k,t));
+            }
+
+            for(int k_val = 0; k_val < K; ++k_val){
+                // P_x,y,k_val <=> OR(outgoing_edges)
+                vector<int> def_clause = {-p_var(x,y,k_val)};
+                def_clause.insert(def_clause.end(), outgoing_edges.begin(), outgoing_edges.end());
+                add_clause(def_clause);
+
+                for(int edge : outgoing_edges){
+                    add_clause({-edge, p_var(x,y,k_val)});
+                }
+            }
+            
+            // For any two lines k1, k2, they cannot both occupy cell (x,y)
             for (int k1 = 0; k1 < K; ++k1) {
                 for (int k2 = k1 + 1; k2 < K; ++k2) {
                     add_clause({-p_var(x, y, k1), -p_var(x, y, k2)});
@@ -81,134 +195,18 @@ void create_constraints(const Input& input) {
         }
     }
 
-    for (int k = 0; k < K; ++k) {
-        // Constraint 2.1: Start and end points must be on the path
-        add_clause({p_var(input.starts[k].first, input.starts[k].second, k)});
-        add_clause({p_var(input.ends[k].first, input.ends[k].second, k)});
-
-        for (int y = 0; y < M; ++y) {
-            for (int x = 0; x < N; ++x) {
-                bool is_start = (x == input.starts[k].first && y == input.starts[k].second);
-                bool is_end = (x == input.ends[k].first && y == input.ends[k].second);
-
-                // Define potential connecting segments
-                vector<int> adjacent_edges;
-                if (x > 0) adjacent_edges.push_back(h_var(x - 1, y, k)); // Left
-                if (x < N - 1) adjacent_edges.push_back(h_var(x, y, k)); // Right
-                if (y > 0) adjacent_edges.push_back(v_var(x, y - 1, k)); // Up
-                if (y < M - 1) adjacent_edges.push_back(v_var(x, y, k)); // Down
-
-                // Constraint 2.3: Path Flow and Connectivity
-                if (is_start || is_end) {
-                    // Start/End points must have degree 1
-                    add_clause(adjacent_edges); // At least one
-                    for (size_t i = 0; i < adjacent_edges.size(); ++i) {
-                        for (size_t j = i + 1; j < adjacent_edges.size(); ++j) {
-                            add_clause({-adjacent_edges[i], -adjacent_edges[j]}); // At most one
-                        }
-                    }
-                } else {
-                    // Internal points: degree 0 (if not on path) or 2 (if on path)
-                    // If P_x,y,k is false, no edges can be active
-                    for (int edge : adjacent_edges) {
-                        add_clause({-p_var(x, y, k), -edge});
-                    }
-
-                    // If P_x,y,k is true, degree must be 2
-                    // At most two: For any 3 edges, one must be false
-                     if(adjacent_edges.size() >= 3){
-                        for (size_t i = 0; i < adjacent_edges.size(); ++i) {
-                            for (size_t j = i + 1; j < adjacent_edges.size(); ++j) {
-                                for (size_t l = j + 1; l < adjacent_edges.size(); ++l) {
-                                    add_clause({-p_var(x, y, k), -adjacent_edges[i], -adjacent_edges[j], -adjacent_edges[l]});
-                                }
-                            }
-                        }
-                    }
-                    // At least two:
-                    if(adjacent_edges.size() >= 2){
-                         for (size_t i = 0; i < adjacent_edges.size(); ++i) {
-                            vector<int> clause = {-p_var(x, y, k), adjacent_edges[i]};
-                            for(size_t j = 0; j < adjacent_edges.size(); ++j){
-                                if(i != j) clause.push_back(-adjacent_edges[j]);
-                            }
-                            add_clause(clause);
-                        }
-                    }
-                }
-
-                // Constraint 3.1: Defining a turn
-                vector<int> horizontal_edges;
-                if (x > 0) horizontal_edges.push_back(h_var(x-1,y,k));
-                if (x < N-1) horizontal_edges.push_back(h_var(x,y,k));
-
-                vector<int> vertical_edges;
-                if (y > 0) vertical_edges.push_back(v_var(x,y-1,k));
-                if (y < M-1) vertical_edges.push_back(v_var(x,y,k));
-
-                if (!horizontal_edges.empty() && !vertical_edges.empty()) {
-                    int turn_v = t_var(x, y, k);
-                    // T_x,y,k <=> (any H_edge) AND (any V_edge)
-                    // Simplified: Turn if one H and one V are present
-                    // This is complex, a simpler proxy: if degree is 2 and edges are not colinear.
-                    // A turn exists if a cell has one horizontal and one vertical segment.
-                    // (H_left or H_right) and (V_up or V_down) => T
-                    if (x > 0 && y > 0) add_clause({-h_var(x - 1, y, k), -v_var(x, y - 1, k), turn_v});
-                    if (x > 0 && y < M - 1) add_clause({-h_var(x - 1, y, k), -v_var(x, y, k), turn_v});
-                    if (x < N - 1 && y > 0) add_clause({-h_var(x, y, k), -v_var(x, y - 1, k), turn_v});
-                    if (x < N - 1 && y < M - 1) add_clause({-h_var(x, y, k), -v_var(x, y, k), turn_v});
-                }
-            }
-        }
-
-        // Constraint 2.2: Linking path segments to cells
-        for(int y = 0; y < M; ++y) {
-            for(int x = 0; x < N - 1; ++x) {
-                add_clause({-h_var(x, y, k), p_var(x, y, k)});
-                add_clause({-h_var(x, y, k), p_var(x + 1, y, k)});
-            }
-        }
-        for(int y = 0; y < M - 1; ++y) {
-            for(int x = 0; x < N; ++x) {
-                add_clause({-v_var(x, y, k), p_var(x, y, k)});
-                add_clause({-v_var(x, y, k), p_var(x, y + 1, k)});
-            }
-        }
-
-        // Constraint 3.2: Limiting the number of turns
-        vector<int> turn_vars;
-        for (int y = 0; y < M; ++y) {
-            for (int x = 0; x < N; ++x) {
-                turn_vars.push_back(t_var(x, y, k));
-            }
-        }
-
-        if (turn_vars.size() > J) {
-             vector<vector<int>> turn_combinations;
-             vector<int> current_combination;
-             combinations(0, J + 1, turn_vars.size(), current_combination, turn_combinations);
-
-             for(const auto& combo : turn_combinations) {
-                 vector<int> clause;
-                 for(int index : combo) {
-                     clause.push_back(-turn_vars[index]);
-                 }
-                 add_clause(clause);
-             }
-        }
-    }
-
-    // Part II: Popular cells constraint
+    // --- PART II: POPULAR CELLS CONSTRAINT ---
     if (input.scenario == 2) {
         for (const auto& cell : input.popular_cells) {
             vector<int> popular_clause;
-            for (int k = 0; k < K; ++k) {
-                popular_clause.push_back(p_var(cell.first, cell.second, k));
+            for (int k_val = 0; k_val < K; ++k_val) {
+                popular_clause.push_back(p_var(cell.first, cell.second, k_val));
             }
             add_clause(popular_clause);
         }
     }
 }
+
 
 int main(int argc, char* argv[]) {
     if (argc != 2) {
@@ -251,15 +249,13 @@ int main(int argc, char* argv[]) {
 
     create_constraints(input);
 
-    int num_vars = K * N * M + K * (N - 1) * M + K * N * (M - 1) + K * N * M;
-
     ofstream outfile(satinput_file);
     if (!outfile.is_open()) {
         cerr << "Error: Could not open file " << satinput_file << endl;
         return 1;
     }
 
-    outfile << "p cnf " << num_vars << " " << clauses.size() << endl;
+    outfile << "p cnf " << total_variables << " " << clauses.size() << endl;
     for (const auto& clause : clauses) {
         for (int literal : clause) {
             outfile << literal << " ";
@@ -270,3 +266,4 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
+
