@@ -1,163 +1,170 @@
 #include <iostream>
-#include <vector>
 #include <fstream>
+#include <vector>
 #include <string>
 #include <sstream>
-#include <algorithm>
-#include <unordered_set>
 
 using namespace std;
 
-// Structure to hold input data
-struct Input {
-    int N, M, K, J;
-    vector<pair<int, int>> starts;
-    vector<pair<int, int>> ends;
-};
+// --- Global Variables ---
+// These will be read from the .city file
+int N, M, K, J, P, scenario;
+vector<pair<int, int>> start_cells;
+vector<pair<int, int>> end_cells;
 
-// Grid dimensions and line/turn counts
-int N, M, K, J;
+// This will store the SAT solver's variable assignments
+vector<bool> assignments;
 
-// --- Variable Mapping (Must match encoder.cpp) ---
-int num_vars_per_edge_type;
-int hr_base, hl_base, vd_base, vu_base, p_base;
-
-void setup_var_map() {
-    num_vars_per_edge_type = N * M * K * (J + 1);
-    hr_base = 1;
-    hl_base = hr_base + num_vars_per_edge_type;
-    vd_base = hl_base + num_vars_per_edge_type;
-    vu_base = vd_base + num_vars_per_edge_type;
-    p_base = vu_base + num_vars_per_edge_type;
+// --- Variable Mapping (MUST match encoder.cpp exactly) ---
+int is_occupied(int r, int c, int k) {
+    return 1 + k * N * M + r * N + c;
 }
 
-int edge_var_offset(int x, int y, int k, int t) {
-    return k * (N * M * (J + 1)) + y * (N * (J + 1)) + x * (J + 1) + t;
+// --- Helper Functions ---
+bool is_valid(int r, int c) {
+    return (r >= 0 && c >= 0 && r < M && c < N);
 }
 
-int hr_var(int x, int y, int k, int t) { return hr_base + edge_var_offset(x, y, k, t); }
-int hl_var(int x, int y, int k, int t) { return hl_base + edge_var_offset(x, y, k, t); }
-int vd_var(int x, int y, int k, int t) { return vd_base + edge_var_offset(x, y, k, t); }
-int vu_var(int x, int y, int k, int t) { return vu_base + edge_var_offset(x, y, k, t); }
-
-
+// --- Main Function ---
 int main(int argc, char* argv[]) {
+
+    // 1. Check for correct command-line arguments
     if (argc != 2) {
-        cerr << "Usage: ./decoder <testcase>" << endl;
+        cerr << "Usage: ./decoder <testcase_basename>" << endl;
         return 1;
     }
 
+    // 2. Construct file names from the base name
     string basename = argv[1];
     string city_file = basename + ".city";
     string satoutput_file = basename + ".satoutput";
     string metromap_file = basename + ".metromap";
 
-    // Read city file for dimensions and start/end points
-    ifstream city_infile(city_file);
-    if (!city_infile.is_open()) {
-        cerr << "Error: Could not open file " << city_file << endl;
+    // 3. Open the output file for writing the final metro map
+    ofstream map_out(metromap_file);
+    if (!map_out.is_open()) {
+        cerr << "Error: Could not open file for writing: " << metromap_file << endl;
         return 1;
     }
-    Input input;
-    int scenario, P;
-    city_infile >> scenario;
-    city_infile >> input.N >> input.M >> input.K >> input.J;
-    if (scenario == 2) city_infile >> P;
 
-    N = input.N; M = input.M; K = input.K; J = input.J;
-    setup_var_map(); // Initialize variable mapping based on grid params
-
-    for (int i = 0; i < K; ++i) {
-        int sx, sy, ex, ey;
-        city_infile >> sx >> sy >> ex >> ey;
-        input.starts.push_back({sx, sy});
-        input.ends.push_back({ex, ey});
-    }
-    city_infile.close();
-
-    // Read SAT solver output
-    ifstream sat_infile(satoutput_file);
-     if (!sat_infile.is_open()) {
+    // 4. Read the SAT solver's output
+    ifstream sat_in(satoutput_file);
+    if (!sat_in.is_open()) {
         cerr << "Error: Could not open file " << satoutput_file << endl;
+        map_out.close();
         return 1;
     }
+
     string status;
-    getline(sat_infile, status);
+    sat_in >> status;
 
-    ofstream map_outfile(metromap_file);
-    if (!map_outfile.is_open()) {
-        cerr << "Error: Could not open file " << metromap_file << endl;
-        return 1;
-    }
-
+    // 5. Handle the UNSAT case
     if (status == "UNSAT") {
-        map_outfile << "0" << endl;
-        sat_infile.close();
-        map_outfile.close();
+        map_out << "0" << endl; // Output a single 0 as per the problem description
+        sat_in.close();
+        map_out.close();
         return 0;
     }
 
-    // Use a hash set for efficient lookups of true variables
-    unordered_set<int> model;
-    int literal;
-    while(sat_infile >> literal) {
-        if(literal > 0) {
-            model.insert(literal);
+    // 6. Read the original problem description from the .city file
+    ifstream city_in(city_file);
+    if (!city_in.is_open()) {
+        cerr << "Error: Could not open file " << city_file << endl;
+        sat_in.close();
+        map_out.close();
+        return 1;
+    }
+
+    // Read problem parameters
+    city_in >> scenario;
+    if (scenario == 1) {
+        city_in >> M >> N >> K >> J; // Corrected order to match encoder
+    } else {
+        city_in >> M >> N >> K >> J >> P; // Corrected order to match encoder
+    }
+
+    // Read start and end cells for each metro line
+    for (int i = 0; i < K; ++i) {
+        // CRITICAL: Match the encoder's input reading (y, x) -> (row, col)
+        int sr, sc, er, ec;
+        city_in >> sr >> sc >> er >> ec; 
+        start_cells.push_back({sr, sc});
+        end_cells.push_back({er, ec});
+    }
+    city_in.close(); // Done with the city file
+
+    // 7. Parse the SAT variable assignments
+    // Calculate total variables to size the vector correctly
+    int TOTAL_VARS = 2 * N * M * K + (J + 1) * N * M * K;
+    assignments.resize(TOTAL_VARS + 1, false);
+
+    int var;
+    while (sat_in >> var) {
+        if (var > 0) {
+            if (var <= TOTAL_VARS) {
+                assignments[var] = true;
+            }
         }
     }
-    sat_infile.close();
+    sat_in.close();
 
-    // Reconstruct paths for each metro line
+    // 8. Reconstruct and print the path for each metro line
     for (int k = 0; k < K; ++k) {
         string path_str = "";
-        pair<int, int> current_pos = input.starts[k];
+        
+        int current_r = start_cells[k].first;
+        int current_c = start_cells[k].second;
+        
+        int end_r = end_cells[k].first;
+        int end_c = end_cells[k].second;
 
-        while (current_pos != input.ends[k]) {
-            int cx = current_pos.first;
-            int cy = current_pos.second;
+        // CRITICAL FIX: Instead of a complex visited array, just track the previous cell.
+        // This is sufficient because the SAT constraints guarantee a simple path.
+        int prev_r = -1; // Sentinel value, won't match any valid cell
+        int prev_c = -1;
+        
+        while (current_r != end_r || current_c != end_c) {
+            // Define neighbor checks: Up, Down, Left, Right
+            int dr[] = {-1, 1, 0, 0};
+            int dc[] = {0, 0, -1, 1};
+            char move_char[] = {'U', 'D', 'L', 'R'};
+
             bool found_next_step = false;
+            for (int i = 0; i < 4; ++i) {
+                int nr = current_r + dr[i];
+                int nc = current_c + dc[i];
 
-            for (int t = 0; t <= J; ++t) {
-                // Check Right
-                if (cx < N - 1 && model.count(hr_var(cx, cy, k, t))) {
-                    path_str += "R";
-                    current_pos = {cx + 1, cy};
-                    found_next_step = true;
-                    break;
-                }
-                // Check Left
-                if (cx > 0 && model.count(hl_var(cx, cy, k, t))) {
-                    path_str += "L";
-                    current_pos = {cx - 1, cy};
-                    found_next_step = true;
-                    break;
-                }
-                // Check Down
-                if (cy < M - 1 && model.count(vd_var(cx, cy, k, t))) {
-                    path_str += "D";
-                    current_pos = {cx, cy + 1};
-                    found_next_step = true;
-                    break;
-                }
-                // Check Up
-                if (cy > 0 && model.count(vu_var(cx, cy, k, t))) {
-                    path_str += "U";
-                    current_pos = {cx, cy - 1};
-                    found_next_step = true;
-                    break;
+                // Check if neighbor is valid, is NOT the previous cell, and is occupied
+                if (is_valid(nr, nc) && (nr != prev_r || nc != prev_c)) {
+                    int var_id = is_occupied(nr, nc, k);
+                    if (assignments[var_id]) {
+                        // This is the next cell in the path
+                        path_str += move_char[i];
+                        
+                        // Update state for the next iteration
+                        prev_r = current_r;
+                        prev_c = current_c;
+                        current_r = nr;
+                        current_c = nc;
+
+                        found_next_step = true;
+                        break; // Exit neighbor check and move to the next path segment
+                    }
                 }
             }
-             if (!found_next_step) {
-                // This should not happen in a valid SAT solution
-                cerr << "Error: Path reconstruction failed for line " << k << " at (" << cx << "," << cy << ")" << endl;
-                break;
+            if (!found_next_step) {
+                 // This block should ideally not be reached if the SAT solution is valid.
+                 // It acts as a failsafe to prevent a true infinite loop.
+                 cerr << "Error: Path reconstruction is stuck for line " << k << " at (" 
+                      << current_r << "," << current_c << ")" << endl;
+                 break; 
             }
         }
-        map_outfile << path_str << "0" << endl;
+        
+        // Write the reconstructed path for line k to the output file
+        map_out << path_str << "0" << endl;
     }
 
-    map_outfile.close();
-
+    map_out.close();
     return 0;
 }
-
