@@ -1,170 +1,317 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
-#include <string>
+#include <map>
+#include <set>
 #include <sstream>
+#include <algorithm>
 
 using namespace std;
 
-// --- Global Variables ---
-// These will be read from the .city file
+// Global Variables
 int N, M, K, J, P, scenario;
-vector<pair<int, int>> start_cells;
-vector<pair<int, int>> end_cells;
+vector<pair<int,int>> start_cells;
+vector<pair<int,int>> end_cells;
+vector<pair<int,int>> popular_cells;
+set<pair<int,int>> terminal_cells;
+map<int, bool> assignment;
+vector<vector<int>> grid;  // Grid to store which line passes through each cell (-1 = empty)
 
-// This will store the SAT solver's variable assignments
-vector<bool> assignments;
-
-// --- Variable Mapping (MUST match encoder.cpp exactly) ---
+// Variable encoding functions (same as encoder)
 int is_occupied(int r, int c, int k) {
-    return 1 + k * N * M + r * N + c;
+    return 1 + k*N*M + r*N + c;
 }
 
-// --- Helper Functions ---
-bool is_valid(int r, int c) {
-    return (r >= 0 && c >= 0 && r < M && c < N);
+int is_turn(int r, int c, int k) {
+    return K*N*M + 1 + k*N*M + r*N + c;
 }
 
-// --- Main Function ---
+int count_turn(int r, int c, int k, int p) {
+    return 2*K*N*M + 1 + p*K*N*M + k*N*M + r*N + c;
+}
+
+// Read the SAT output file
+bool read_sat_output(string filename) {
+    ifstream infile(filename);
+    if (!infile.is_open()) {
+        cerr << "Error: Could not open file " << filename << endl;
+        return false;
+    }
+    
+    string line;
+    getline(infile, line);
+    
+    if (line == "UNSAT") {
+        return false;
+    }
+    
+    // Read the variable assignments
+    int var;
+    while (infile >> var) {
+        if (var == 0) break;
+        assignment[abs(var)] = (var > 0);
+    }
+    
+    infile.close();
+    return true;
+}
+
+// Build the grid from SAT solution
+void build_grid() {
+    grid.assign(M, vector<int>(N, -1));
+    
+    for (int r = 0; r < M; r++) {
+        for (int c = 0; c < N; c++) {
+            for (int k = 0; k < K; k++) {
+                int var = is_occupied(r, c, k);
+                if (assignment[var]) {
+                    grid[r][c] = k;
+                }
+            }
+        }
+    }
+}
+
+// Print the grid for visualization
+void print_grid() {
+    cout << "\n=== Metro Map Grid ===" << endl;
+    cout << "  ";
+    for (int c = 0; c < N; c++) {
+        cout << c << " ";
+    }
+    cout << endl;
+    
+    for (int r = 0; r < M; r++) {
+        cout << r << " ";
+        for (int c = 0; c < N; c++) {
+            if (grid[r][c] == -1) {
+                cout << ". ";
+            } else {
+                cout << grid[r][c] << " ";
+            }
+        }
+        cout << endl;
+    }
+    
+    // Print legend
+    cout << "\nLegend:" << endl;
+    for (int k = 0; k < K; k++) {
+        cout << "Line " << k << ": (" << start_cells[k].second << "," << start_cells[k].first 
+             << ") -> (" << end_cells[k].second << "," << end_cells[k].first << ")" << endl;
+    }
+    
+    if (scenario == 2 && P > 0) {
+        cout << "\nPopular cells: ";
+        for (auto& p : popular_cells) {
+            cout << "(" << p.second << "," << p.first << ") ";
+        }
+        cout << endl;
+    }
+    cout << endl;
+}
+
+// Find the path for a given metro line k
+vector<char> find_path(int k) {
+    vector<char> path;
+    
+    int sr = start_cells[k].first;
+    int sc = start_cells[k].second;
+    int er = end_cells[k].first;
+    int ec = end_cells[k].second;
+    
+    // BFS/DFS to reconstruct path
+    vector<vector<bool>> visited(M, vector<bool>(N, false));
+    vector<pair<int,int>> path_cells;
+    
+    // Start from the start cell
+    int curr_r = sr;
+    int curr_c = sc;
+    path_cells.push_back({curr_r, curr_c});
+    visited[curr_r][curr_c] = true;
+    
+    // Follow the path until we reach the end
+    while (curr_r != er || curr_c != ec) {
+        // Find the next cell (should have exactly one unvisited neighbor for line k)
+        bool found = false;
+        
+        // Check all 4 directions
+        vector<pair<int,int>> directions = {{-1,0}, {1,0}, {0,-1}, {0,1}};
+        
+        for (auto& dir : directions) {
+            int nr = curr_r + dir.first;
+            int nc = curr_c + dir.second;
+            
+            if (nr >= 0 && nr < M && nc >= 0 && nc < N && 
+                !visited[nr][nc] && grid[nr][nc] == k) {
+                
+                // Move to this cell
+                path_cells.push_back({nr, nc});
+                visited[nr][nc] = true;
+                found = true;
+                
+                curr_r = nr;
+                curr_c = nc;
+                break;
+            }
+        }
+        
+        if (!found) {
+            cerr << "Error: Path reconstruction failed for line " << k << endl;
+            break;
+        }
+    }
+    
+    // Convert path cells to directions
+    for (int i = 1; i < path_cells.size(); i++) {
+        int dr = path_cells[i].first - path_cells[i-1].first;
+        int dc = path_cells[i].second - path_cells[i-1].second;
+        
+        if (dr == -1) path.push_back('U');
+        else if (dr == 1) path.push_back('D');
+        else if (dc == -1) path.push_back('L');
+        else if (dc == 1) path.push_back('R');
+    }
+    
+    return path;
+}
+
+// Print detailed path information
+void print_path_details(int k, vector<char>& path) {
+    cout << "Line " << k << " path: ";
+    
+    int r = start_cells[k].first;
+    int c = start_cells[k].second;
+    
+    cout << "(" << c << "," << r << ")";
+    
+    for (char dir : path) {
+        if (dir == 'U') r--;
+        else if (dir == 'D') r++;
+        else if (dir == 'L') c--;
+        else if (dir == 'R') c++;
+        
+        cout << " -> (" << c << "," << r << ")";
+    }
+    cout << endl;
+    
+    // Count turns
+    int turns = 0;
+    for (int i = 1; i < path.size(); i++) {
+        if (path[i] != path[i-1]) {
+            turns++;
+        }
+    }
+    cout << "  Number of turns: " << turns << endl;
+}
+
 int main(int argc, char* argv[]) {
-
-    // 1. Check for correct command-line arguments
     if (argc != 2) {
-        cerr << "Usage: ./decoder <testcase_basename>" << endl;
+        cerr << "Usage: ./decoder <testcase>" << endl;
         return 1;
     }
-
-    // 2. Construct file names from the base name
+    
     string basename = argv[1];
     string city_file = basename + ".city";
     string satoutput_file = basename + ".satoutput";
     string metromap_file = basename + ".metromap";
-
-    // 3. Open the output file for writing the final metro map
-    ofstream map_out(metromap_file);
-    if (!map_out.is_open()) {
-        cerr << "Error: Could not open file for writing: " << metromap_file << endl;
+    
+    // Read city file
+    ifstream cityfile(city_file);
+    if (!cityfile.is_open()) {
+        cerr << "Error: Could not open file " << city_file << endl;
         return 1;
     }
-
-    // 4. Read the SAT solver's output
-    ifstream sat_in(satoutput_file);
-    if (!sat_in.is_open()) {
-        cerr << "Error: Could not open file " << satoutput_file << endl;
-        map_out.close();
-        return 1;
+    
+    cityfile >> scenario;
+    
+    if (scenario == 1) {
+        cityfile >> N >> M >> K >> J;
+    } else {
+        cityfile >> N >> M >> K >> J >> P;
     }
-
-    string status;
-    sat_in >> status;
-
-    // 5. Handle the UNSAT case
-    if (status == "UNSAT") {
-        map_out << "0" << endl; // Output a single 0 as per the problem description
-        sat_in.close();
-        map_out.close();
+    
+    for (int i = 0; i < K; ++i) {
+        int sx, sy, ex, ey;
+        cityfile >> sy >> sx >> ey >> ex;
+        start_cells.push_back({sx, sy});
+        end_cells.push_back({ex, ey});
+        terminal_cells.insert({sx, sy});
+        terminal_cells.insert({ex, ey});
+    }
+    
+    if (scenario == 2) {
+        for (int i = 0; i < P; ++i) {
+            int px, py;
+            cityfile >> px >> py;
+            popular_cells.push_back({px, py});
+        }
+    }
+    
+    cityfile.close();
+    
+    // Read SAT output
+    if (!read_sat_output(satoutput_file)) {
+        // UNSAT case
+        ofstream outfile(metromap_file);
+        if (!outfile.is_open()) {
+            cerr << "Error: Could not open file " << metromap_file << endl;
+            return 1;
+        }
+        outfile << "0" << endl;
+        outfile.close();
+        
+        cout << "Problem is UNSATISFIABLE" << endl;
         return 0;
     }
-
-    // 6. Read the original problem description from the .city file
-    ifstream city_in(city_file);
-    if (!city_in.is_open()) {
-        cerr << "Error: Could not open file " << city_file << endl;
-        sat_in.close();
-        map_out.close();
+    
+    // Build grid from SAT solution
+    build_grid();
+    
+    // Print the grid for visualization
+    print_grid();
+    
+    // Find and output paths
+    ofstream outfile(metromap_file);
+    if (!outfile.is_open()) {
+        cerr << "Error: Could not open file " << metromap_file << endl;
         return 1;
     }
-
-    // Read problem parameters
-    city_in >> scenario;
-    if (scenario == 1) {
-        city_in >> M >> N >> K >> J; // Corrected order to match encoder
-    } else {
-        city_in >> M >> N >> K >> J >> P; // Corrected order to match encoder
+    
+    cout << "=== Path Details ===" << endl;
+    
+    for (int k = 0; k < K; k++) {
+        vector<char> path = find_path(k);
+        
+        // Print to console for debugging
+        print_path_details(k, path);
+        
+        // Write to output file
+        for (char dir : path) {
+            outfile << dir << " ";
+        }
+        outfile << "0" << endl;
     }
-
-    // Read start and end cells for each metro line
-    for (int i = 0; i < K; ++i) {
-        // CRITICAL: Match the encoder's input reading (y, x) -> (row, col)
-        int sr, sc, er, ec;
-        city_in >> sr >> sc >> er >> ec; 
-        start_cells.push_back({sr, sc});
-        end_cells.push_back({er, ec});
-    }
-    city_in.close(); // Done with the city file
-
-    // 7. Parse the SAT variable assignments
-    // Calculate total variables to size the vector correctly
-    int TOTAL_VARS = 2 * N * M * K + (J + 1) * N * M * K;
-    assignments.resize(TOTAL_VARS + 1, false);
-
-    int var;
-    while (sat_in >> var) {
-        if (var > 0) {
-            if (var <= TOTAL_VARS) {
-                assignments[var] = true;
+    
+    outfile.close();
+    
+    // Verify constraints
+    cout << "\n=== Constraint Verification ===" << endl;
+    
+    // Check if all popular cells are covered (for scenario 2)
+    if (scenario == 2) {
+        cout << "Popular cells coverage:" << endl;
+        for (auto& p : popular_cells) {
+            int r = p.first;
+            int c = p.second;
+            if (grid[r][c] != -1) {
+                cout << "  Cell (" << c << "," << r << ") covered by line " << grid[r][c] << endl;
+            } else {
+                cout << "  ERROR: Cell (" << c << "," << r << ") NOT covered!" << endl;
             }
         }
     }
-    sat_in.close();
-
-    // 8. Reconstruct and print the path for each metro line
-    for (int k = 0; k < K; ++k) {
-        string path_str = "";
-        
-        int current_r = start_cells[k].first;
-        int current_c = start_cells[k].second;
-        
-        int end_r = end_cells[k].first;
-        int end_c = end_cells[k].second;
-
-        // CRITICAL FIX: Instead of a complex visited array, just track the previous cell.
-        // This is sufficient because the SAT constraints guarantee a simple path.
-        int prev_r = -1; // Sentinel value, won't match any valid cell
-        int prev_c = -1;
-        
-        while (current_r != end_r || current_c != end_c) {
-            // Define neighbor checks: Up, Down, Left, Right
-            int dr[] = {-1, 1, 0, 0};
-            int dc[] = {0, 0, -1, 1};
-            char move_char[] = {'U', 'D', 'L', 'R'};
-
-            bool found_next_step = false;
-            for (int i = 0; i < 4; ++i) {
-                int nr = current_r + dr[i];
-                int nc = current_c + dc[i];
-
-                // Check if neighbor is valid, is NOT the previous cell, and is occupied
-                if (is_valid(nr, nc) && (nr != prev_r || nc != prev_c)) {
-                    int var_id = is_occupied(nr, nc, k);
-                    if (assignments[var_id]) {
-                        // This is the next cell in the path
-                        path_str += move_char[i];
-                        
-                        // Update state for the next iteration
-                        prev_r = current_r;
-                        prev_c = current_c;
-                        current_r = nr;
-                        current_c = nc;
-
-                        found_next_step = true;
-                        break; // Exit neighbor check and move to the next path segment
-                    }
-                }
-            }
-            if (!found_next_step) {
-                 // This block should ideally not be reached if the SAT solution is valid.
-                 // It acts as a failsafe to prevent a true infinite loop.
-                 cerr << "Error: Path reconstruction is stuck for line " << k << " at (" 
-                      << current_r << "," << current_c << ")" << endl;
-                 break; 
-            }
-        }
-        
-        // Write the reconstructed path for line k to the output file
-        map_out << path_str << "0" << endl;
-    }
-
-    map_out.close();
+    
+    cout << "\nOutput written to " << metromap_file << endl;
+    
     return 0;
 }

@@ -48,8 +48,8 @@ vector<pair<int,int>>  gen_neighbours (int r,int c){
 
     return neighbours;
 }
-pair<int,int> prev (int r,int c){
 
+pair<int,int> prev (int r,int c){
     if (c==0){
         return {r-1,N-1};
     }else{
@@ -78,8 +78,9 @@ void generate_constraints(){
     }
 
     //================================================================================
-    //Constrains 2:Path constraints
-    //(A)Start and end points must be true
+    //Constraint 2: Path constraints
+    
+    //(A) Start and end points must be true
     for (int i=0;i<K;i++){
         int sx=start_cells[i].first;
         int sy=start_cells[i].second;
@@ -109,224 +110,305 @@ void generate_constraints(){
         vector<int> c1;
         vector<int> c2;
 
-        //Atleast one
+        // At least one neighbor for start cell
         for (auto &p:n1){
             c1.push_back(is_occupied(p.first,p.second,i));
         }
+        clauses.push_back(c1);
+
+        // At least one neighbor for end cell
         for (auto &p:n2){
             c2.push_back(is_occupied(p.first,p.second,i));
         }
-        clauses.push_back(c1);
         clauses.push_back(c2);
 
-        //Atmost one
+        // At most one neighbor for start cell
         for (int a=0;a<n1.size();a++){
             for (int b=a+1;b<n1.size();b++){
                 int A1=is_occupied(n1[a].first,n1[a].second,i);
                 int A2=is_occupied(n1[b].first,n1[b].second,i);
-
                 clauses.push_back({-1*A1,-1*A2});
             }
         }
+        
+        // At most one neighbor for end cell
         for (int a=0;a<n2.size();a++){
             for (int b=a+1;b<n2.size();b++){
                 int A1=is_occupied(n2[a].first,n2[a].second,i);
                 int A2=is_occupied(n2[b].first,n2[b].second,i);
-
                 clauses.push_back({-1*A1,-1*A2});
             }
         }
     }
+
+    
+    
     //(C) Exactly 2 neighbours for intermediate cells
-    for (int r=0;r<M;r++){
-        for (int c=0;c<N;c++){
-            if (terminal_cells.find({r,c})!=terminal_cells.end()){
-                continue;
-            }
-
-            for (int k=0;k<K;k++){
-                vector<pair<int,int>> neighbours = gen_neighbours(r,c);
-
-                //Atmost 2 neighbours
-                for (int a=0;a<neighbours.size();a++){
-                    for (int b=a+1;b<neighbours.size();b++){
-                        for (int c=b+1;c<neighbours.size();c++){
-
-                            int A = is_occupied(r,c,k);
-                            int A1=is_occupied(neighbours[a].first,neighbours[a].second,k);
-                            int A2=is_occupied(neighbours[b].first,neighbours[b].second,k);
-                            int A3=is_occupied(neighbours[c].first,neighbours[c].second,k);
-
-                            clauses.push_back({-1*A,-1*A1,-1*A2,-1*A3});
+    for (int r = 0; r < M; ++r) {
+        for (int c = 0; c < N; ++c) {
+            // Skip all start/end “terminal” cells
+            if (terminal_cells.count({r,c})) continue;
+            for (int k = 0; k < K; ++k) {
+                int A = is_occupied(r,c,k);
+                auto neighbours = gen_neighbours(r,c);
+                int num = neighbours.size();
+                // (1) At-most-two: forbid any 3 neighbors being true with A
+                if (num >= 3) {
+                    for (int i = 0; i < num; i++) {
+                        for (int j = i+1; j < num; j++) {
+                            for (int l = j+1; l < num; l++) {
+                                int A1 = is_occupied(neighbours[i].first, neighbours[i].second, k);
+                                int A2 = is_occupied(neighbours[j].first, neighbours[j].second, k);
+                                int A3 = is_occupied(neighbours[l].first, neighbours[l].second, k);
+                                clauses.push_back({-A, -A1, -A2, -A3});
+                            }
                         }
                     }
                 }
-
-                //Atlest 2 neighbours
-                for (int a=0;a<neighbours.size();a++){
-                    for (int b=a+1;b<neighbours.size();b++){
-                        for (int c=b+1;c<neighbours.size();c++){
-
-                            int A = is_occupied(r,c,k);
-                            int A1=is_occupied(neighbours[a].first,neighbours[a].second,k);
-                            int A2=is_occupied(neighbours[b].first,neighbours[b].second,k);
-                            int A3=is_occupied(neighbours[c].first,neighbours[c].second,k);
-
-                            clauses.push_back({-1*A,A1,A2,A3});
+                // (2) At-least-two: depending on neighbor count
+                if (num == 2) {
+                    // Exactly 2 neighbors: both must be occupied if A is true
+                    int A1 = is_occupied(neighbours[0].first, neighbours[0].second, k);
+                    int A2 = is_occupied(neighbours[1].first, neighbours[1].second, k);
+                    clauses.push_back({-A, A1});
+                    clauses.push_back({-A, A2});
+                } else if (num == 3) {
+                    // 3 neighbors: at least 2 of the 3
+                    int A1 = is_occupied(neighbours[0].first, neighbours[0].second, k);
+                    int A2 = is_occupied(neighbours[1].first, neighbours[1].second, k);
+                    int A3 = is_occupied(neighbours[2].first, neighbours[2].second, k);
+                    clauses.push_back({-A, A1, A2});
+                    clauses.push_back({-A, A1, A3});
+                    clauses.push_back({-A, A2, A3});
+                } else if (num == 4) {
+                    // 4 neighbors: enforce at least 2 of 4 by skip-1 clauses
+                    for (int skip = 0; skip < num; skip++) {
+                        vector<int> clause = {-A};
+                        for (int i = 0; i < num; i++) {
+                            if (i != skip) {
+                                clause.push_back(is_occupied(neighbours[i].first, neighbours[i].second, k));
+                            }
                         }
+                        clauses.push_back(clause);
                     }
                 }
             }
         }
     }
-    //================================================================================
-    //Constraint 3: Turn Constraints
 
-    //(A)Defining turn
+    
+    //================================================================================
+    //================================================================================
+//Constraint 3: Turn Constraints
+
+    //(A) Defining turn - ALL 8 turn types
     for (int r=0;r<M;r++){
         for (int c=0;c<N;c++){
+            // Skip terminal cells
             if (terminal_cells.find({r,c})!=terminal_cells.end()){
                 continue;
             }
+            
             for (int k=0;k<K;k++){
                 
-                //Turn 1
+                // TURNS: All 8 L-shaped patterns
+                
+                // Turn 1: From top, going right
                 if (is_valid(r-1,c) && is_valid(r,c+1)){
                     int A1=is_occupied(r-1,c,k);
                     int A2=is_occupied(r,c,k);
                     int A3=is_occupied(r,c+1,k);
-                    int A = is_turn(r,c,k);
-
-                    clauses.push_back({-1*A1,-1*A2,-1*A3,A});
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
                 }
-                //Turn 2
+                
+                // Turn 2: From top, going left
                 if (is_valid(r-1,c) && is_valid(r,c-1)){
                     int A1=is_occupied(r-1,c,k);
                     int A2=is_occupied(r,c,k);
                     int A3=is_occupied(r,c-1,k);
-                    int A = is_turn(r,c,k);
-
-                    clauses.push_back({-1*A1,-1*A2,-1*A3,A});
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
                 }
-                //Turn 3
+                
+                // Turn 3: From bottom, going right
+                if (is_valid(r+1,c) && is_valid(r,c+1)){
+                    int A1=is_occupied(r+1,c,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r,c+1,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
+                }
+                
+                // Turn 4: From bottom, going left
+                if (is_valid(r+1,c) && is_valid(r,c-1)){
+                    int A1=is_occupied(r+1,c,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r,c-1,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
+                }
+                
+                // Turn 5: From right, going down
                 if (is_valid(r,c+1) && is_valid(r+1,c)){
                     int A1=is_occupied(r,c+1,k);
                     int A2=is_occupied(r,c,k);
                     int A3=is_occupied(r+1,c,k);
-                    int A = is_turn(r,c,k);
-
-                    clauses.push_back({-1*A1,-1*A2,-1*A3,A});
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
                 }
-                //Turn 4
+                
+                // Turn 6: From right, going up
+                if (is_valid(r,c+1) && is_valid(r-1,c)){
+                    int A1=is_occupied(r,c+1,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r-1,c,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
+                }
+                
+                // Turn 7: From left, going down
                 if (is_valid(r,c-1) && is_valid(r+1,c)){
                     int A1=is_occupied(r,c-1,k);
                     int A2=is_occupied(r,c,k);
                     int A3=is_occupied(r+1,c,k);
-                    int A = is_turn(r,c,k);
-
-                    clauses.push_back({-1*A1,-1*A2,-1*A3,A});
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
+                }
+                
+                // Turn 8: From left, going up
+                if (is_valid(r,c-1) && is_valid(r-1,c)){
+                    int A1=is_occupied(r,c-1,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r-1,c,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,T});
+                }
+                
+                // NO TURNS: Straight paths must NOT be turns
+                
+                // Horizontal straight
+                if (is_valid(r,c-1) && is_valid(r,c+1)){
+                    int A1=is_occupied(r,c-1,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r,c+1,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,-T});
+                }
+                
+                // Vertical straight
+                if (is_valid(r-1,c) && is_valid(r+1,c)){
+                    int A1=is_occupied(r-1,c,k);
+                    int A2=is_occupied(r,c,k);
+                    int A3=is_occupied(r+1,c,k);
+                    int T = is_turn(r,c,k);
+                    clauses.push_back({-A1,-A2,-A3,-T});
                 }
             }
         }
     }
 
+    // Replace the entire turn counting section (Part B) with this:
+
     //(B) Constraining turns using cumulative counting
-    for (int k = 0; k < K; k++) {
-        for (int r = 0; r < M; r++) {
-            for (int c = 0; c < N; c++) {
+    for (int k=0;k<K;k++){
+        for (int r=0;r<M;r++){
+            for (int c=0;c<N;c++){
                 
-                // --- At most one turn count value can be true for any cell ---
-                // This ensures that the turn count S for a cell is unique.
+                // IMPORTANT: Enforce mutual exclusivity of turn counts
+                // At most one turn count value can be true for any cell
                 for (int p1 = 0; p1 <= J; p1++) {
                     for (int p2 = p1 + 1; p2 <= J; p2++) {
                         clauses.push_back({-count_turn(r, c, k, p1), -count_turn(r, c, k, p2)});
                     }
                 }
-
-                // --- Base Case: First cell in the grid traversal (0,0) ---
-                if (r == 0 && c == 0) {
-                    // S_{0,0,0,k} <=> !T_{0,0,k}
-                    // (Turn count at (0,0) is 0 if it's not a turn)
-                    clauses.push_back({-count_turn(0, 0, k, 0), -is_turn(0, 0, k)});
-                    clauses.push_back({count_turn(0, 0, k, 0), is_turn(0, 0, k)});
-
-                    if (J >= 1) {
-                        // S_{0,0,1,k} <=> T_{0,0,k}
-                        // (Turn count at (0,0) is 1 if it is a turn)
-                        clauses.push_back({-count_turn(0, 0, k, 1), is_turn(0, 0, k)});
-                        clauses.push_back({count_turn(0, 0, k, 1), -is_turn(0, 0, k)});
+                
+                if (r==0 && c==0){ //First cell
+                    
+                    // At (0,0): count is 0 if no turn, 1 if turn
+                    int T = is_turn(0,0,k);
+                    int S0 = count_turn(0,0,k,0);
+                    
+                    // S0 <=> !T
+                    clauses.push_back({-T, -S0});
+                    clauses.push_back({T, S0});
+                    
+                    if (J>=1){
+                        int S1 = count_turn(0,0,k,1);
+                        // S1 <=> T
+                        clauses.push_back({T, -S1});
+                        clauses.push_back({-T, S1});
                     }
                     
-                    // Turn count at (0,0) cannot be more than 1.
+                    // Turn count at (0,0) cannot be more than 1
                     for (int p = 2; p <= J; p++) {
                         clauses.push_back({-count_turn(0, 0, k, p)});
                     }
-
-                } else { // --- Recursive Step for all other cells ---
                     
-                    pair<int, int> prev_cell = prev(r, c);
+                }else if (r==M-1 && c==N-1){ //Last cell
+                    
+                    // CRITICAL FIX: At the last cell, one of 0..J must be true
+                    vector<int> at_least_one_clause;
+                    for (int j=0;j<=J;j++){
+                        at_least_one_clause.push_back(count_turn(M-1,N-1,k,j));
+                    }
+                    clauses.push_back(at_least_one_clause);
+                    
+                    // AND explicitly forbid any count > J (this is the key fix!)
+                    // This ensures we never exceed J turns
+                    // Since we only have variables for counts 0 to J, this is already
+                    // implicitly handled by not creating variables for counts > J
+                    
+                }else{ // Intermediate cells
+                    
+                    auto prev_cell = prev(r,c);
                     int pr = prev_cell.first;
                     int pc = prev_cell.second;
-
                     int T_curr = is_turn(r, c, k);
-
+                    
                     for (int p = 0; p <= J; p++) {
                         int S_curr = count_turn(r, c, k, p);
                         
-                        // Case 1: The turn count is 0 (p=0)
                         if (p == 0) {
-                            // Simplified formula: S_{curr,0,k} <=> S_{prev,0,k} AND !T_{curr,k}
+                            // S_{curr,0} <=> (S_{prev,0} AND !T_curr)
                             int S_prev_0 = count_turn(pr, pc, k, 0);
                             
-                            // This converts to 3 CNF clauses:
+                            // Forward implication: S_curr => (S_prev_0 AND !T_curr)
                             clauses.push_back({-S_curr, S_prev_0});
                             clauses.push_back({-S_curr, -T_curr});
+                            
+                            // Backward implication: (S_prev_0 AND !T_curr) => S_curr
                             clauses.push_back({-S_prev_0, T_curr, S_curr});
-
-                        // Case 2: The turn count is greater than 0 (p>0)
-                        } else {
-                            // Full formula from the image:
-                            // S_curr <=> (S_{prev,p,k} AND !T_curr) OR (S_{prev,p-1,k} AND T_curr)
+                            
+                        } else { // p > 0
+                            // S_{curr,p} <=> (S_{prev,p} AND !T_curr) OR (S_{prev,p-1} AND T_curr)
                             int S_prev_p = count_turn(pr, pc, k, p);
                             int S_prev_p_minus_1 = count_turn(pr, pc, k, p - 1);
-
-                            // This converts to 5 CNF clauses:
-                            // Clauses for <= (if right side is true, S_curr must be true)
+                            
+                            // Backward implication (two cases lead to S_curr)
                             clauses.push_back({-S_prev_p, T_curr, S_curr});
                             clauses.push_back({-S_prev_p_minus_1, -T_curr, S_curr});
                             
-                            // Clauses for => (if S_curr is true, right side must be true)
+                            // Forward implication (S_curr requires one of the two cases)
                             clauses.push_back({-S_curr, S_prev_p, S_prev_p_minus_1});
-                            clauses.push_back({-S_curr, S_prev_p, -T_curr}); // Mistake in formula derivation, corrected here. This should be !T_curr.
-                            clauses.push_back({-S_curr, S_prev_p_minus_1, T_curr}); // This should be T_curr.
-
-                            // Corrected derivation for =>
-                            // S_curr => (S_prev_p AND !T_curr) OR (S_prev_p_minus_1 AND T_curr)
-                            // is equivalent to:
-                            // (\neg S_curr \lor S_prev_p \lor S_prev_p_minus_1)
-                            // (\neg S_curr \lor S_prev_p \lor T_curr)
-                            // (\neg S_curr \lor \neg T_curr \lor S_prev_p_minus_1)
-                            
-                            // Let's re-add the correct clauses for =>
-                            clauses.push_back({-S_curr, S_prev_p, S_prev_p_minus_1});
-                            clauses.push_back({-S_curr, S_prev_p, T_curr}); //This seems wrong. It implies if S_curr and not S_prev_p then T_curr must be true.
-                                                                           //The logic S_curr => (A or B) becomes (!S_curr or A or B). Let A = S_prev_p & !T_curr, B = S_prev_p-1 & T_curr.
-                                                                           // (!S_curr or (S_prev_p & !T_curr) or (S_prev_p-1 & T_curr)).
-                                                                           // Distribution: (!S_curr or S_prev_p or S_prev_p-1) & (!S_curr or S_prev_p or T_curr) & (!S_curr or !T_curr or S_prev_p-1) & (!S_curr or !T_curr or T_curr).
-                            // Final correct clauses for =>
                             clauses.push_back({-S_curr, S_prev_p, T_curr});
-                            clauses.push_back({-S_curr, S_prev_p_minus_1, -T_curr});
+                            clauses.push_back({-S_curr, -T_curr, S_prev_p_minus_1});
                         }
                     }
+                    
+                    // ADDITIONAL: Ensure at least one count is true for each cell
+                    // This helps the SAT solver maintain consistency
+                    vector<int> at_least_one;
+                    for (int p = 0; p <= J; p++) {
+                        at_least_one.push_back(count_turn(r, c, k, p));
+                    }
+                    clauses.push_back(at_least_one);
                 }
             }
         }
     }
-
-
-
     //================================================================================
-    //Constarint 4: Popular cells must be filled (ONLY FOR SCENARIO 2)
+    //Constraint 4: Popular cells must be filled (ONLY FOR SCENARIO 2)
     if (scenario==2){
         for (auto p:popular_cells){
             vector <int> clause;
@@ -335,7 +417,6 @@ void generate_constraints(){
             int c=p.second;
 
             for (int k=0;k<K;k++){
-
                 int Ak = is_occupied(r,c,k);
                 clause.push_back(Ak);
             }
@@ -382,10 +463,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (scenario == 2) {
-
         for (int i = 0; i < P; ++i) {
             int px, py;
-            infile >> px >> py;
+            infile >> py >> px;
             popular_cells.push_back({px, py});
         }
     }
