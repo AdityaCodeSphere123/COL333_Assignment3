@@ -2,268 +2,589 @@
 #include <vector>
 #include <fstream>
 #include <string>
-#include <sstream>
+#include <algorithm>
+#include <memory>
+#include <set>
 
-using namespace std;
-
-// Structure to hold input data
-struct Input {
-    int N, M, K, J;
-    vector<pair<int, int>> starts;
-    vector<pair<int, int>> ends;
-    int scenario;
-    int P = 0;
-    vector<pair<int, int>> popular_cells;
-};
-
-// Global vector to store all clauses
-vector<vector<int>> clauses;
-
-// Grid dimensions and line/turn counts
-int N, M, K, J;
-
-// --- New Variable Mapping ---
-// We use directed edge variables with an associated turn count.
-// The variable space is partitioned into 5 blocks:
-// 1. HR: Rightward horizontal edges: (x,y) -> (x+1,y)
-// 2. HL: Leftward horizontal edges:  (x,y) -> (x-1,y)
-// 3. VD: Downward vertical edges:    (x,y) -> (x,y+1)
-// 4. VU: Upward vertical edges:      (x,y) -> (x,y-1)
-// 5. P:  Cell occupancy (auxiliary): line k occupies (x,y)
-
-int num_vars_per_edge_type;
-int hr_base, hl_base, vd_base, vu_base, p_base;
-int total_variables;
-
-void setup_var_map() {
-    // Size of one edge block, e.g., all HR variables for all cells, lines, and turns.
-    num_vars_per_edge_type = N * M * K * (J + 1);
-    hr_base = 1;
-    hl_base = hr_base + num_vars_per_edge_type;
-    vd_base = hl_base + num_vars_per_edge_type;
-    vu_base = vd_base + num_vars_per_edge_type;
-    p_base = vu_base + num_vars_per_edge_type;
-    total_variables = p_base + (N * M * K) - 1;
-}
-
-// Calculates the unique offset for a variable within its block.
-int edge_var_offset(int x, int y, int k, int t) {
-    return k * (N * M * (J + 1)) + y * (N * (J + 1)) + x * (J + 1) + t;
-}
-
-// Get the variable number for each directed edge type
-int hr_var(int x, int y, int k, int t) { return hr_base + edge_var_offset(x, y, k, t); }
-int hl_var(int x, int y, int k, int t) { return hl_base + edge_var_offset(x, y, k, t); }
-int vd_var(int x, int y, int k, int t) { return vd_base + edge_var_offset(x, y, k, t); }
-int vu_var(int x, int y, int k, int t) { return vu_base + edge_var_offset(x, y, k, t); }
-
-// Get the variable number for the auxiliary cell occupancy variable
-int p_var(int x, int y, int k) {
-    return p_base + k * (N * M) + y * N + x;
-}
-
-// Helper to add a clause
-void add_clause(const vector<int>& clause) {
-    clauses.push_back(clause);
-}
-
-
-void create_constraints(const Input& input) {
-    N = input.N; M = input.M; K = input.K; J = input.J;
-    setup_var_map();
-
-    for (int k = 0; k < K; ++k) {
-        int sx = input.starts[k].first, sy = input.starts[k].second;
-        int ex = input.ends[k].first,   ey = input.ends[k].second;
-
-        // --- START & END NODE CONSTRAINTS ---
-        vector<int> start_outgoing_t0;
-        if (sx < N - 1) start_outgoing_t0.push_back(hr_var(sx, sy, k, 0));
-        if (sx > 0)     start_outgoing_t0.push_back(hl_var(sx, sy, k, 0));
-        if (sy < M - 1) start_outgoing_t0.push_back(vd_var(sx, sy, k, 0));
-        if (sy > 0)     start_outgoing_t0.push_back(vu_var(sx, sy, k, 0));
-
-        // Start node: Exactly one outgoing edge, with 0 turns.
-        add_clause(start_outgoing_t0); // At least one
-        for (size_t i = 0; i < start_outgoing_t0.size(); ++i) {
-            for (size_t j = i + 1; j < start_outgoing_t0.size(); ++j) {
-                add_clause({-start_outgoing_t0[i], -start_outgoing_t0[j]}); // At most one
+class MetroSATEncoder {
+private:
+    // Problem parameters
+    int gridWidth;      // N columns
+    int gridHeight;     // M rows  
+    int numLines;       // K metro lines
+    int maxTurns;       // J max turns per line
+    int problemType;    // 1 or 2 (basic or with popular cells)
+    
+    // Variable counter for SAT encoding
+    int variableCounter;
+    
+    // Grid representation: -1 = normal, 0 = start, 1 = end
+    std::vector<std::vector<int>> gridMap;
+    
+    // Metro line data
+    struct Railway {
+        int startX, startY;
+        int endX, endY;
+    };
+    std::vector<Railway> railways;
+    
+    // Popular cells for problem type 2
+    std::vector<std::pair<int, int>> popularCells;
+    
+    // CNF clauses storage
+    std::vector<std::vector<int>> cnfClauses;
+    
+    // Direction encoding: 0=North, 1=East, 2=South, 3=West
+    enum Direction { NORTH = 0, EAST = 1, SOUTH = 2, WEST = 3 };
+    
+public:
+    MetroSATEncoder() : variableCounter(0) {}
+    
+    // Read input from file
+    bool loadProblem(const std::string& filename) {
+        std::ifstream input(filename);
+        if (!input.is_open()) return false;
+        
+        input >> problemType >> gridWidth >> gridHeight >> numLines >> maxTurns;
+        
+        // Initialize grid
+        gridMap.assign(gridHeight, std::vector<int>(gridWidth, -1));
+        railways.resize(numLines);
+        
+        // Read metro lines
+        for (int i = 0; i < numLines; ++i) {
+            input >> railways[i].startX >> railways[i].startY;
+            input >> railways[i].endX >> railways[i].endY;
+            
+            gridMap[railways[i].startY][railways[i].startX] = 0;  // Mark start
+            gridMap[railways[i].endY][railways[i].endX] = 1;      // Mark end
+        }
+        
+        // Read popular cells if problem type 2
+        if (problemType == 2) {
+            int numPopular;
+            input >> numPopular;
+            popularCells.resize(numPopular);
+            for (int i = 0; i < numPopular; ++i) {
+                input >> popularCells[i].first >> popularCells[i].second;
             }
         }
-        // No outgoing edges with > 0 turns from start
-        for (int t = 1; t <= J; ++t) {
-            if (sx < N - 1) add_clause({-hr_var(sx, sy, k, t)});
-            if (sx > 0)     add_clause({-hl_var(sx, sy, k, t)});
-            if (sy < M - 1) add_clause({-vd_var(sx, sy, k, t)});
-            if (sy > 0)     add_clause({-vu_var(sx, sy, k, t)});
+        
+        input.close();
+        return true;
+    }
+    
+    // Generate SAT encoding
+    void generateSAT() {
+        // Reserve initial variable space
+        variableCounter = calculateMaxVariable();
+        
+        // Add all constraints
+        addCellOccupancyConstraints();
+        addStartPointConstraints();
+        addEndPointConstraints();
+        addBoundaryConstraints();
+        addPathContinuityConstraints();
+        addTerminalVariableConstraints();
+        
+        if (problemType == 2) {
+            addPopularCellConstraints();
         }
-
-
-        vector<int> end_incoming;
-        for (int t = 0; t <= J; ++t) {
-            if (ex < N - 1) end_incoming.push_back(hr_var(ex-1, ey, k, t));
-            if (ex > 0)     end_incoming.push_back(hl_var(ex+1, ey, k, t));
-            if (ey < M - 1) end_incoming.push_back(vd_var(ex, ey-1, k, t));
-            if (ey > 0)     end_incoming.push_back(vu_var(ex, ey+1, k, t));
-        }
-
-        // End node: Exactly one incoming edge, with any valid turn count. No outgoing edges.
-        add_clause(end_incoming); // At least one
-        for (size_t i = 0; i < end_incoming.size(); ++i) {
-            for (size_t j = i + 1; j < end_incoming.size(); ++j) {
-                add_clause({-end_incoming[i], -end_incoming[j]}); // At most one
+    }
+    
+    // Output SAT formula to file
+    void writeSAT(const std::string& outputFile) {
+        std::ofstream output(outputFile);
+        
+        // Write header
+        output << "p cnf " << variableCounter << " " << cnfClauses.size() << std::endl;
+        
+        // Write clauses
+        for (const auto& clause : cnfClauses) {
+            for (int lit : clause) {
+                output << lit << " ";
             }
+            output << "0\n";
         }
-        // No outgoing from end
-        for(int t=0; t<=J; ++t){
-             if (ex < N - 1) add_clause({-hr_var(ex, ey, k, t)});
-             if (ex > 0) add_clause({-hl_var(ex, ey, k, t)});
-             if (ey < M - 1) add_clause({-vd_var(ex, ey, k, t)});
-             if (ey > 0) add_clause({-vu_var(ex, ey, k, t)});
+        
+        output.close();
+    }
+    
+private:
+    // Variable encoding for cell (x,y) with line k, direction d, turn t
+    int getCellVar(int x, int y, int line, int dir, int turn) {
+        return 1 + (line * gridHeight * gridWidth * 4 * (maxTurns + 2)) +
+               (x * gridHeight * 4 * (maxTurns + 2)) +
+               (y * 4 * (maxTurns + 2)) +
+               (dir * (maxTurns + 2)) + turn;
+    }
+    
+    // Variable for terminal state of line k at turn t
+    int getTerminalVar(int line, int turn) {
+        int base = numLines * gridHeight * gridWidth * 4 * (maxTurns + 2);
+        return 1 + base + (line * (maxTurns + 2)) + turn;
+    }
+    
+    // Calculate maximum variable needed
+    int calculateMaxVariable() {
+        return getTerminalVar(numLines - 1, maxTurns + 1) + 100; // Extra buffer
+    }
+    
+    // Get next available variable for auxiliary variables
+    int getNextVar() {
+        return ++variableCounter;
+    }
+    
+    // Add at-most-one constraint using sequential counter encoding
+    void addAtMostOne(const std::vector<int>& vars) {
+        if (vars.size() <= 1) return;
+        
+        if (vars.size() == 2) {
+            cnfClauses.push_back({-vars[0], -vars[1]});
+            return;
         }
-
-        // --- INTERNAL NODE CONSTRAINTS (Flow Conservation & Turn Logic) ---
-        for (int y = 0; y < M; ++y) {
-            for (int x = 0; x < N; ++x) {
-                if ((x == sx && y == sy) || (x == ex && y == ey)) continue;
-
-                // Gather all possible incoming and outgoing edges for this cell
-                vector<int> incoming, outgoing;
-                vector<pair<int, int>> in_H, in_V, out_H, out_V;
-
-                // Incoming Edges
-                if (x > 0) for(int t=0; t<=J; ++t) { incoming.push_back(hr_var(x-1,y,k,t)); in_H.push_back({hr_var(x-1,y,k,t), t}); }
-                if (x < N-1) for(int t=0; t<=J; ++t) { incoming.push_back(hl_var(x+1,y,k,t)); in_H.push_back({hl_var(x+1,y,k,t), t}); }
-                if (y > 0) for(int t=0; t<=J; ++t) { incoming.push_back(vd_var(x,y-1,k,t)); in_V.push_back({vd_var(x,y-1,k,t), t}); }
-                if (y < M-1) for(int t=0; t<=J; ++t) { incoming.push_back(vu_var(x,y+1,k,t)); in_V.push_back({vu_var(x,y+1,k,t), t}); }
-
-                // Outgoing Edges
-                if (x < N-1) for(int t=0; t<=J; ++t) { outgoing.push_back(hr_var(x,y,k,t)); out_H.push_back({hr_var(x,y,k,t), t}); }
-                if (x > 0) for(int t=0; t<=J; ++t) { outgoing.push_back(hl_var(x,y,k,t)); out_H.push_back({hl_var(x,y,k,t), t}); }
-                if (y < M-1) for(int t=0; t<=J; ++t) { outgoing.push_back(vd_var(x,y,k,t)); out_V.push_back({vd_var(x,y,k,t), t}); }
-                if (y > 0) for(int t=0; t<=J; ++t) { outgoing.push_back(vu_var(x,y,k,t)); out_V.push_back({vu_var(x,y,k,t), t}); }
-
-                // At most one incoming edge, at most one outgoing edge
-                for (size_t i = 0; i < incoming.size(); ++i) for (size_t j = i + 1; j < incoming.size(); ++j) add_clause({-incoming[i], -incoming[j]});
-                for (size_t i = 0; i < outgoing.size(); ++i) for (size_t j = i + 1; j < outgoing.size(); ++j) add_clause({-outgoing[i], -outgoing[j]});
-
-                // If any edge comes in, exactly one must go out (and vice versa)
-                for(int v_in : incoming) { vector<int> clause = {-v_in}; clause.insert(clause.end(), outgoing.begin(), outgoing.end()); add_clause(clause); }
-                for(int v_out : outgoing) { vector<int> clause = {-v_out}; clause.insert(clause.end(), incoming.begin(), incoming.end()); add_clause(clause); }
-
-                // Turn Propagation Logic
-                // Case 1: Straight (H->H or V->V). Turn count must be identical.
-                for(auto const& in : in_H) for(auto const& out : out_H) if(in.second != out.second) add_clause({-in.first, -out.first});
-                for(auto const& in : in_V) for(auto const& out : out_V) if(in.second != out.second) add_clause({-in.first, -out.first});
-
-                // Case 2: Turn (H->V or V->H). Turn count must increment by 1.
-                for(auto const& in : in_H) for(auto const& out : out_V) if(in.second + 1 != out.second) add_clause({-in.first, -out.first});
-                for(auto const& in : in_V) for(auto const& out : out_H) if(in.second + 1 != out.second) add_clause({-in.first, -out.first});
+        
+        // Sequential counter encoding for efficiency
+        std::vector<int> auxVars;
+        for (size_t i = 0; i < vars.size() - 1; ++i) {
+            auxVars.push_back(getNextVar());
+        }
+        
+        // First variable implies first auxiliary
+        cnfClauses.push_back({-vars[0], auxVars[0]});
+        
+        // Middle variables
+        for (size_t i = 1; i < vars.size() - 1; ++i) {
+            cnfClauses.push_back({-vars[i], auxVars[i]});
+            cnfClauses.push_back({-auxVars[i-1], auxVars[i]});
+            cnfClauses.push_back({-vars[i], -auxVars[i-1]});
+        }
+        
+        // Last variable
+        cnfClauses.push_back({-vars.back(), -auxVars.back()});
+    }
+    
+    // Add at-least-one constraint
+    void addAtLeastOne(const std::vector<int>& vars) {
+        if (!vars.empty()) {
+            cnfClauses.push_back(vars);
+        }
+    }
+    
+    // Add exactly-one constraint
+    void addExactlyOne(const std::vector<int>& vars) {
+        addAtLeastOne(vars);
+        addAtMostOne(vars);
+    }
+    
+    // Each cell can have at most one metro line passing through
+    void addCellOccupancyConstraints() {
+        for (int x = 0; x < gridWidth; ++x) {
+            for (int y = 0; y < gridHeight; ++y) {
+                if (gridMap[y][x] == 1) continue; // Skip end cells
+                
+                std::vector<int> cellVars;
+                for (int line = 0; line < numLines; ++line) {
+                    for (int dir = 0; dir < 4; ++dir) {
+                        for (int turn = 0; turn <= maxTurns; ++turn) {
+                            cellVars.push_back(getCellVar(x, y, line, dir, turn));
+                        }
+                    }
+                }
+                addAtMostOne(cellVars);
             }
         }
     }
-
-    // --- CONSTRAINT 1: AT MOST ONE METRO LINE PER CELL ---
-    for (int y = 0; y < M; ++y) {
-        for (int x = 0; x < N; ++x) {
-            // Define P_x,y,k as true if any edge leaves cell (x,y) for line k
-            vector<int> outgoing_edges;
-            for(int t=0; t<=J; ++t) {
-                if(x<N-1) outgoing_edges.push_back(hr_var(x,y,k,t));
-                if(x>0)   outgoing_edges.push_back(hl_var(x,y,k,t));
-                if(y<M-1) outgoing_edges.push_back(vd_var(x,y,k,t));
-                if(y>0)   outgoing_edges.push_back(vu_var(x,y,k,t));
+    
+    // Start point must have exactly one outgoing arrow at turn 0
+    void addStartPointConstraints() {
+        for (int line = 0; line < numLines; ++line) {
+            int sx = railways[line].startX;
+            int sy = railways[line].startY;
+            
+            std::vector<int> startVars;
+            
+            // Check all valid directions from start
+            if (sx + 1 < gridWidth && gridMap[sy][sx + 1] != 1) {
+                startVars.push_back(getCellVar(sx, sy, line, EAST, 0));
             }
-
-            for(int k_val = 0; k_val < K; ++k_val){
-                // P_x,y,k_val <=> OR(outgoing_edges)
-                vector<int> def_clause = {-p_var(x,y,k_val)};
-                def_clause.insert(def_clause.end(), outgoing_edges.begin(), outgoing_edges.end());
-                add_clause(def_clause);
-
-                for(int edge : outgoing_edges){
-                    add_clause({-edge, p_var(x,y,k_val)});
+            if (sx - 1 >= 0 && gridMap[sy][sx - 1] != 1) {
+                startVars.push_back(getCellVar(sx, sy, line, WEST, 0));
+            }
+            if (sy + 1 < gridHeight && gridMap[sy + 1][sx] != 1) {
+                startVars.push_back(getCellVar(sx, sy, line, SOUTH, 0));
+            }
+            if (sy - 1 >= 0 && gridMap[sy - 1][sx] != 1) {
+                startVars.push_back(getCellVar(sx, sy, line, NORTH, 0));
+            }
+            
+            addExactlyOne(startVars);
+            
+            // No arrows at start cell for turn > 0
+            for (int turn = 1; turn <= maxTurns; ++turn) {
+                for (int dir = 0; dir < 4; ++dir) {
+                    cnfClauses.push_back({-getCellVar(sx, sy, line, dir, turn)});
                 }
             }
             
-            // For any two lines k1, k2, they cannot both occupy cell (x,y)
-            for (int k1 = 0; k1 < K; ++k1) {
-                for (int k2 = k1 + 1; k2 < K; ++k2) {
-                    add_clause({-p_var(x, y, k1), -p_var(x, y, k2)});
+            // No other line can enter the start cell
+            preventEntryToCell(sx, sy, -1);
+        }
+    }
+    
+    // End point must have exactly one incoming arrow
+    void addEndPointConstraints() {
+        for (int line = 0; line < numLines; ++line) {
+            int ex = railways[line].endX;
+            int ey = railways[line].endY;
+            
+            std::vector<int> incomingVars;
+            
+            for (int turn = 0; turn <= maxTurns; ++turn) {
+                // Check all adjacent cells that can point to end
+                if (ex > 0 && gridMap[ey][ex - 1] != 1) {
+                    incomingVars.push_back(getCellVar(ex - 1, ey, line, EAST, turn));
+                }
+                if (ex < gridWidth - 1 && gridMap[ey][ex + 1] != 1) {
+                    incomingVars.push_back(getCellVar(ex + 1, ey, line, WEST, turn));
+                }
+                if (ey > 0 && gridMap[ey - 1][ex] != 1) {
+                    incomingVars.push_back(getCellVar(ex, ey - 1, line, SOUTH, turn));
+                }
+                if (ey < gridHeight - 1 && gridMap[ey + 1][ex] != 1) {
+                    incomingVars.push_back(getCellVar(ex, ey + 1, line, NORTH, turn));
+                }
+            }
+            
+            addExactlyOne(incomingVars);
+            
+            // Link incoming arrows to terminal variables
+            for (int turn = 0; turn <= maxTurns; ++turn) {
+                if (ex > 0 && gridMap[ey][ex - 1] != 1) {
+                    cnfClauses.push_back({-getCellVar(ex - 1, ey, line, EAST, turn), 
+                                         getTerminalVar(line, turn)});
+                }
+                if (ex < gridWidth - 1 && gridMap[ey][ex + 1] != 1) {
+                    cnfClauses.push_back({-getCellVar(ex + 1, ey, line, WEST, turn), 
+                                         getTerminalVar(line, turn)});
+                }
+                if (ey > 0 && gridMap[ey - 1][ex] != 1) {
+                    cnfClauses.push_back({-getCellVar(ex, ey - 1, line, SOUTH, turn), 
+                                         getTerminalVar(line, turn)});
+                }
+                if (ey < gridHeight - 1 && gridMap[ey + 1][ex] != 1) {
+                    cnfClauses.push_back({-getCellVar(ex, ey + 1, line, NORTH, turn), 
+                                         getTerminalVar(line, turn)});
+                }
+            }
+            
+            // No other lines can enter this end cell
+            preventEntryToCell(ex, ey, line);
+        }
+    }
+    
+    // Prevent entry to a specific cell (except for allowed line)
+    void preventEntryToCell(int x, int y, int allowedLine) {
+        for (int line = 0; line < numLines; ++line) {
+            if (line == allowedLine) continue;
+            
+            for (int turn = 0; turn <= maxTurns; ++turn) {
+                if (x > 0 && gridMap[y][x - 1] != 1) {
+                    cnfClauses.push_back({-getCellVar(x - 1, y, line, EAST, turn)});
+                }
+                if (x < gridWidth - 1 && gridMap[y][x + 1] != 1) {
+                    cnfClauses.push_back({-getCellVar(x + 1, y, line, WEST, turn)});
+                }
+                if (y > 0 && gridMap[y - 1][x] != 1) {
+                    cnfClauses.push_back({-getCellVar(x, y - 1, line, SOUTH, turn)});
+                }
+                if (y < gridHeight - 1 && gridMap[y + 1][x] != 1) {
+                    cnfClauses.push_back({-getCellVar(x, y + 1, line, NORTH, turn)});
                 }
             }
         }
     }
-
-    // --- PART II: POPULAR CELLS CONSTRAINT ---
-    if (input.scenario == 2) {
-        for (const auto& cell : input.popular_cells) {
-            vector<int> popular_clause;
-            for (int k_val = 0; k_val < K; ++k_val) {
-                popular_clause.push_back(p_var(cell.first, cell.second, k_val));
+    
+    // Boundary constraints - no arrows pointing outside grid
+    void addBoundaryConstraints() {
+        // Left boundary
+        for (int y = 0; y < gridHeight; ++y) {
+            if (gridMap[y][0] == 1) continue;
+            for (int line = 0; line < numLines; ++line) {
+                for (int turn = 0; turn <= maxTurns; ++turn) {
+                    cnfClauses.push_back({-getCellVar(0, y, line, WEST, turn)});
+                }
             }
-            add_clause(popular_clause);
+        }
+        
+        // Right boundary
+        for (int y = 0; y < gridHeight; ++y) {
+            if (gridMap[y][gridWidth - 1] == 1) continue;
+            for (int line = 0; line < numLines; ++line) {
+                for (int turn = 0; turn <= maxTurns; ++turn) {
+                    cnfClauses.push_back({-getCellVar(gridWidth - 1, y, line, EAST, turn)});
+                }
+            }
+        }
+        
+        // Top boundary
+        for (int x = 0; x < gridWidth; ++x) {
+            if (gridMap[0][x] == 1) continue;
+            for (int line = 0; line < numLines; ++line) {
+                for (int turn = 0; turn <= maxTurns; ++turn) {
+                    cnfClauses.push_back({-getCellVar(x, 0, line, NORTH, turn)});
+                }
+            }
+        }
+        
+        // Bottom boundary
+        for (int x = 0; x < gridWidth; ++x) {
+            if (gridMap[gridHeight - 1][x] == 1) continue;
+            for (int line = 0; line < numLines; ++line) {
+                for (int turn = 0; turn <= maxTurns; ++turn) {
+                    cnfClauses.push_back({-getCellVar(x, gridHeight - 1, line, SOUTH, turn)});
+                }
+            }
         }
     }
-}
-
+    
+    // Path continuity constraints
+    void addPathContinuityConstraints() {
+        for (int line = 0; line < numLines; ++line) {
+            for (int turn = 0; turn <= maxTurns; ++turn) {
+                for (int x = 0; x < gridWidth; ++x) {
+                    for (int y = 0; y < gridHeight; ++y) {
+                        if (gridMap[y][x] == 1) continue;
+                        
+                        bool isStart = (x == railways[line].startX && y == railways[line].startY);
+                        
+                        // Forward propagation
+                        addForwardPropagation(x, y, line, turn);
+                        
+                        // Backward requirement (except for start cells)
+                        if (!isStart) {
+                            addBackwardRequirement(x, y, line, turn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    // Forward propagation - if arrow at (x,y), must continue
+    void addForwardPropagation(int x, int y, int line, int turn) {
+        // EAST arrow
+        if (x < gridWidth - 1 && gridMap[y][x + 1] != 1) {
+            std::vector<int> nextOptions;
+            nextOptions.push_back(getCellVar(x + 1, y, line, EAST, turn));
+            if (turn < maxTurns) {
+                nextOptions.push_back(getCellVar(x + 1, y, line, NORTH, turn + 1));
+                nextOptions.push_back(getCellVar(x + 1, y, line, SOUTH, turn + 1));
+            }
+            if (!nextOptions.empty()) {
+                nextOptions.insert(nextOptions.begin(), -getCellVar(x, y, line, EAST, turn));
+                cnfClauses.push_back(nextOptions);
+            }
+        }
+        
+        // WEST arrow
+        if (x > 0 && gridMap[y][x - 1] != 1) {
+            std::vector<int> nextOptions;
+            nextOptions.push_back(getCellVar(x - 1, y, line, WEST, turn));
+            if (turn < maxTurns) {
+                nextOptions.push_back(getCellVar(x - 1, y, line, NORTH, turn + 1));
+                nextOptions.push_back(getCellVar(x - 1, y, line, SOUTH, turn + 1));
+            }
+            if (!nextOptions.empty()) {
+                nextOptions.insert(nextOptions.begin(), -getCellVar(x, y, line, WEST, turn));
+                cnfClauses.push_back(nextOptions);
+            }
+        }
+        
+        // NORTH arrow
+        if (y > 0 && gridMap[y - 1][x] != 1) {
+            std::vector<int> nextOptions;
+            nextOptions.push_back(getCellVar(x, y - 1, line, NORTH, turn));
+            if (turn < maxTurns) {
+                nextOptions.push_back(getCellVar(x, y - 1, line, EAST, turn + 1));
+                nextOptions.push_back(getCellVar(x, y - 1, line, WEST, turn + 1));
+            }
+            if (!nextOptions.empty()) {
+                nextOptions.insert(nextOptions.begin(), -getCellVar(x, y, line, NORTH, turn));
+                cnfClauses.push_back(nextOptions);
+            }
+        }
+        
+        // SOUTH arrow
+        if (y < gridHeight - 1 && gridMap[y + 1][x] != 1) {
+            std::vector<int> nextOptions;
+            nextOptions.push_back(getCellVar(x, y + 1, line, SOUTH, turn));
+            if (turn < maxTurns) {
+                nextOptions.push_back(getCellVar(x, y + 1, line, EAST, turn + 1));
+                nextOptions.push_back(getCellVar(x, y + 1, line, WEST, turn + 1));
+            }
+            if (!nextOptions.empty()) {
+                nextOptions.insert(nextOptions.begin(), -getCellVar(x, y, line, SOUTH, turn));
+                cnfClauses.push_back(nextOptions);
+            }
+        }
+    }
+    
+    // Backward requirement - arrow must come from somewhere
+    void addBackwardRequirement(int x, int y, int line, int turn) {
+        // For EAST arrow at (x,y)
+        {
+            std::vector<int> sources;
+            if (x > 0 && gridMap[y][x - 1] != 1) {
+                sources.push_back(getCellVar(x - 1, y, line, EAST, turn));
+            }
+            if (turn > 0) {
+                if (y > 0 && gridMap[y - 1][x] != 1) {
+                    sources.push_back(getCellVar(x, y - 1, line, SOUTH, turn - 1));
+                }
+                if (y < gridHeight - 1 && gridMap[y + 1][x] != 1) {
+                    sources.push_back(getCellVar(x, y + 1, line, NORTH, turn - 1));
+                }
+            }
+            if (!sources.empty()) {
+                sources.insert(sources.begin(), -getCellVar(x, y, line, EAST, turn));
+                cnfClauses.push_back(sources);
+            } else {
+                cnfClauses.push_back({-getCellVar(x, y, line, EAST, turn)});
+            }
+        }
+        
+        // For WEST arrow at (x,y)
+        {
+            std::vector<int> sources;
+            if (x < gridWidth - 1 && gridMap[y][x + 1] != 1) {
+                sources.push_back(getCellVar(x + 1, y, line, WEST, turn));
+            }
+            if (turn > 0) {
+                if (y > 0 && gridMap[y - 1][x] != 1) {
+                    sources.push_back(getCellVar(x, y - 1, line, SOUTH, turn - 1));
+                }
+                if (y < gridHeight - 1 && gridMap[y + 1][x] != 1) {
+                    sources.push_back(getCellVar(x, y + 1, line, NORTH, turn - 1));
+                }
+            }
+            if (!sources.empty()) {
+                sources.insert(sources.begin(), -getCellVar(x, y, line, WEST, turn));
+                cnfClauses.push_back(sources);
+            } else {
+                cnfClauses.push_back({-getCellVar(x, y, line, WEST, turn)});
+            }
+        }
+        
+        // For NORTH arrow at (x,y)
+        {
+            std::vector<int> sources;
+            if (y < gridHeight - 1 && gridMap[y + 1][x] != 1) {
+                sources.push_back(getCellVar(x, y + 1, line, NORTH, turn));
+            }
+            if (turn > 0) {
+                if (x > 0 && gridMap[y][x - 1] != 1) {
+                    sources.push_back(getCellVar(x - 1, y, line, EAST, turn - 1));
+                }
+                if (x < gridWidth - 1 && gridMap[y][x + 1] != 1) {
+                    sources.push_back(getCellVar(x + 1, y, line, WEST, turn - 1));
+                }
+            }
+            if (!sources.empty()) {
+                sources.insert(sources.begin(), -getCellVar(x, y, line, NORTH, turn));
+                cnfClauses.push_back(sources);
+            } else {
+                cnfClauses.push_back({-getCellVar(x, y, line, NORTH, turn)});
+            }
+        }
+        
+        // For SOUTH arrow at (x,y)
+        {
+            std::vector<int> sources;
+            if (y > 0 && gridMap[y - 1][x] != 1) {
+                sources.push_back(getCellVar(x, y - 1, line, SOUTH, turn));
+            }
+            if (turn > 0) {
+                if (x > 0 && gridMap[y][x - 1] != 1) {
+                    sources.push_back(getCellVar(x - 1, y, line, EAST, turn - 1));
+                }
+                if (x < gridWidth - 1 && gridMap[y][x + 1] != 1) {
+                    sources.push_back(getCellVar(x + 1, y, line, WEST, turn - 1));
+                }
+            }
+            if (!sources.empty()) {
+                sources.insert(sources.begin(), -getCellVar(x, y, line, SOUTH, turn));
+                cnfClauses.push_back(sources);
+            } else {
+                cnfClauses.push_back({-getCellVar(x, y, line, SOUTH, turn)});
+            }
+        }
+    }
+    
+    // Terminal variable constraints
+    void addTerminalVariableConstraints() {
+        for (int line = 0; line < numLines; ++line) {
+            std::vector<int> termVars;
+            for (int turn = 0; turn <= maxTurns; ++turn) {
+                termVars.push_back(getTerminalVar(line, turn));
+            }
+            addExactlyOne(termVars);
+            
+            // No invalid terminal state
+            cnfClauses.push_back({-getTerminalVar(line, maxTurns + 1)});
+        }
+        
+        // No arrows on normal cells at invalid turn
+        for (int x = 0; x < gridWidth; ++x) {
+            for (int y = 0; y < gridHeight; ++y) {
+                if (gridMap[y][x] == 1) continue;
+                for (int line = 0; line < numLines; ++line) {
+                    for (int dir = 0; dir < 4; ++dir) {
+                        cnfClauses.push_back({-getCellVar(x, y, line, dir, maxTurns + 1)});
+                    }
+                }
+            }
+        }
+    }
+    
+    // Popular cell constraints for problem type 2
+    void addPopularCellConstraints() {
+        for (const auto& [px, py] : popularCells) {
+            std::vector<int> passingVars;
+            
+            for (int line = 0; line < numLines; ++line) {
+                for (int dir = 0; dir < 4; ++dir) {
+                    for (int turn = 0; turn <= maxTurns; ++turn) {
+                        passingVars.push_back(getCellVar(px, py, line, dir, turn));
+                    }
+                }
+            }
+            
+            // At least one metro line must pass through this popular cell
+            addAtLeastOne(passingVars);
+        }
+    }
+};
 
 int main(int argc, char* argv[]) {
     if (argc != 2) {
-        cerr << "Usage: ./encoder <testcase>" << endl;
+        std::cerr << "Usage: " << argv[0] << " <input_file_prefix>" << std::endl;
         return 1;
     }
-
-    string basename = argv[1];
-    string city_file = basename + ".city";
-    string satinput_file = basename + ".satinput";
-
-    ifstream infile(city_file);
-    if (!infile.is_open()) {
-        cerr << "Error: Could not open file " << city_file << endl;
+    
+    std::string prefix(argv[1]);
+    std::string inputFile = prefix + ".city";
+    std::string outputFile = prefix + ".satinput";
+    
+    MetroSATEncoder encoder;
+    
+    if (!encoder.loadProblem(inputFile)) {
+        std::cerr << "Error: Could not read input file " << inputFile << std::endl;
         return 1;
     }
-
-    Input input;
-    infile >> input.scenario;
-    infile >> input.N >> input.M >> input.K >> input.J;
-    if (input.scenario == 2) {
-        infile >> input.P;
-    }
-
-    for (int i = 0; i < input.K; ++i) {
-        int sx, sy, ex, ey;
-        infile >> sx >> sy >> ex >> ey;
-        input.starts.push_back({sx, sy});
-        input.ends.push_back({ex, ey});
-    }
-
-    if (input.scenario == 2) {
-        for (int i = 0; i < input.P; ++i) {
-            int px, py;
-            infile >> px >> py;
-            input.popular_cells.push_back({px, py});
-        }
-    }
-    infile.close();
-
-    create_constraints(input);
-
-    ofstream outfile(satinput_file);
-    if (!outfile.is_open()) {
-        cerr << "Error: Could not open file " << satinput_file << endl;
-        return 1;
-    }
-
-    outfile << "p cnf " << total_variables << " " << clauses.size() << endl;
-    for (const auto& clause : clauses) {
-        for (int literal : clause) {
-            outfile << literal << " ";
-        }
-        outfile << "0" << endl;
-    }
-    outfile.close();
-
+    
+    encoder.generateSAT();
+    encoder.writeSAT(outputFile);
+    
     return 0;
 }
-
