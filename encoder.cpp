@@ -549,7 +549,9 @@ private:
     
     // Popular cell constraints for problem type 2
     void addPopularCellConstraints() {
-        for (const auto& [px, py] : popularCells) {
+        for (const auto& cell : popularCells) {
+            const int px = cell.first;
+            const int py = cell.second;
             std::vector<int> passingVars;
             
             for (int line = 0; line < numLines; ++line) {
